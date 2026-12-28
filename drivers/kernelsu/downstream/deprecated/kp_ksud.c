@@ -1,4 +1,15 @@
-#include <linux/kprobes.h>
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (C) 2026 \xx
+ *
+ * This file is a downstream extension and NOT affiliated, endorsed by,
+ * or maintained by the official KernelSU developers.
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License version 2 as
+ * published by the Free Software Foundation.
+ *
+ */
 
 // sys_newfstat rp
 // upstream: https://github.com/tiann/KernelSU/commit/df640917d11dd0eff1b34ea53ec3c0dc49667002
@@ -9,8 +20,8 @@ static int sys_newfstat_handler_pre(struct kretprobe_instance *p, struct pt_regs
 
 	// grab ptr on entry
 	uintptr_t *arg = (uintptr_t *)p->data;
-	arg[0] = (uintptr_t)PT_REGS_PARM1(regs); 
-	arg[1] = (uintptr_t)PT_REGS_PARM2(regs); 
+	arg[0] = (uintptr_t)PT_REGS_SYSCALL_PARM1(real_regs); 
+	arg[1] = (uintptr_t)PT_REGS_PARM2(real_regs); 
 
 	return 0;
 }
@@ -40,8 +51,8 @@ static int sys_fstat64_handler_pre(struct kretprobe_instance *p, struct pt_regs 
 
 	// grab ptr on entry
 	uintptr_t *arg = (uintptr_t *)p->data;
-	arg[0] = (uintptr_t)PT_REGS_PARM1(regs); 
-	arg[1] = (uintptr_t)PT_REGS_PARM2(regs); 
+	arg[0] = (uintptr_t)PT_REGS_SYSCALL_PARM1(real_regs); 
+	arg[1] = (uintptr_t)PT_REGS_PARM2(real_regs); 
 
 	return 0;
 }
@@ -69,7 +80,7 @@ static struct kretprobe sys_fstat64_rp = {
 static int sys_reboot_handler_pre(struct kprobe *p, struct pt_regs *regs)
 {
 	struct pt_regs *real_regs = PT_REAL_REGS(regs);
-	int *magic1 = (int *)&PT_REGS_PARM1(real_regs); // ptr so we can mutate this
+	int *magic1 = (int *)&PT_REGS_SYSCALL_PARM1(real_regs); // ptr so we can mutate this
 	int magic2 = (int)PT_REGS_PARM2(real_regs);
 	int cmd = (int)PT_REGS_PARM3(real_regs);
 	void __user **arg = (void __user **)&PT_REGS_SYSCALL_PARM4(real_regs);
@@ -97,7 +108,7 @@ static int sys_reboot_handler_pre(struct kprobe *p, struct pt_regs *regs)
 }
 
 static struct kprobe sys_reboot_kp = {
-	.symbol_name = SYS_REBOOT_SYMBOL,
+	.symbol_name = REBOOT_SYMBOL,
 	.pre_handler = sys_reboot_handler_pre,
 };
 
@@ -141,4 +152,3 @@ static __init int kp_ksud_init()
 	kthread_run(unregister_kprobe_function, NULL, "kp_unreg");
 	return 0;
 }
-late_initcall(kp_ksud_init);

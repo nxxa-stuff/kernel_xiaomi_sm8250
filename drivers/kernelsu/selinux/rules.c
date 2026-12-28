@@ -10,17 +10,17 @@ extern int avc_ss_reset(u32 seqno);
 extern int avc_ss_reset(struct selinux_avc *avc, u32 seqno);
 #endif
 // reset avc cache table, otherwise the new rules will not take effect if already denied
-static void reset_avc_cache()
+static void reset_avc_cache(u32 seqno)
 {
 #if ((!defined(KSU_COMPAT_USE_SELINUX_STATE)) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0))
-	avc_ss_reset(0);
-	selnl_notify_policyload(0);
-	selinux_status_update_policyload(0);
+	avc_ss_reset(seqno);
+	selnl_notify_policyload(seqno);
+	selinux_status_update_policyload(seqno);
 #else
 	struct selinux_avc *avc = selinux_state.avc;
-	avc_ss_reset(avc, 0);
-	selnl_notify_policyload(0);
-	selinux_status_update_policyload(&selinux_state, 0);
+	avc_ss_reset(avc, seqno);
+	selnl_notify_policyload(seqno);
+	selinux_status_update_policyload(&selinux_state, seqno);
 #endif
 	selinux_xfrm_notify_policyload();
 }
@@ -29,40 +29,60 @@ static void reset_avc_cache()
 
 #if defined(KSU_COMPAT_USE_SELINUX_STATE)
 static struct policydb *get_policydb(void) { return &selinux_state.ss->policydb; }
-#else
-static struct policydb *get_policydb(void) { return &policydb; }
-#endif
-
-// rwlock
-#if defined(KSU_COMPAT_USE_SELINUX_STATE)
-static inline rwlock_t *ksu_get_policy_rwlock() { return &selinux_state.ss->policy_rwlock; }
-#elif defined(KSU_COMPAT_HAS_EXPORTED_POLICY_RWLOCK)
-static inline rwlock_t *ksu_get_policy_rwlock() { extern rwlock_t policy_rwlock; return &policy_rwlock; }
-#elif defined(CONFIG_KALLSYMS)
-static noinline rwlock_t *ksu_get_policy_rwlock()
+static rwlock_t *get_policy_rwlock(void) { return &selinux_state.ss->policy_rwlock; }
+static u32 get_latest_granting_inc(void)
 {
-	static bool already_ran = false;
-
-	static rwlock_t *policy_rwlock_ksym = NULL;
-
-	if (likely(already_ran))
-		return policy_rwlock_ksym;
-
-	policy_rwlock_ksym = (rwlock_t *)kallsyms_lookup_name("policy_rwlock");
-	if (policy_rwlock_ksym)
-		pr_info("apply_kernelsu_rules: policy_rwlock: 0x%lx via ksym\n", (uintptr_t)policy_rwlock_ksym);
-
-	already_ran = true;
-	return policy_rwlock_ksym;
+	selinux_state.ss->latest_granting++;
+	return selinux_state.ss->latest_granting;
 }
-#else
-static inline rwlock_t *ksu_get_policy_rwlock() { return NULL; }
-#endif
+#else /* ! KSU_COMPAT_USE_SELINUX_STATE */
+static struct policydb *get_policydb(void) { return &policydb; }
+static rwlock_t *get_policy_rwlock(void)
+{
+	extern rwlock_t policy_rwlock __weak;
+	return &policy_rwlock;
+}
+static u32 get_latest_granting_inc(void)
+{
+	extern u32 latest_granting __weak;
+	if (!&latest_granting)
+		return 0;	
+	latest_granting++;
+	return latest_granting;
+}
+#endif /* ! KSU_COMPAT_USE_SELINUX_STATE */
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 2, 0) || defined(KSU_COMPAT_HAS_BACKPORTED_CPUS_PTR)
-static inline const cpumask_t *ksu_get_current_cpumask_t() { return current->cpus_ptr; }
-#else
-static inline cpumask_t *ksu_get_current_cpumask_t() { return &current->cpus_allowed; }
+// override if kallsyms_all
+#if !defined(KSU_COMPAT_USE_SELINUX_STATE) && defined(CONFIG_KALLSYMS_ALL)
+static noinline rwlock_t *ksym_get_policy_rwlock(void)
+{
+	static bool initialized = false;
+	static rwlock_t *lock = nullptr;
+	if (!initialized) {
+		lock = (rwlock_t *)kallsyms_lookup_name("policy_rwlock");
+		initialized = true;
+	}
+
+	return lock;
+}
+#define get_policy_rwlock ksym_get_policy_rwlock
+
+static noinline u32 ksym_get_latest_granting_inc(void)
+{
+	static bool initialized = false;
+	static u32 *granting = nullptr;
+	if (!initialized) {
+		granting = (u32 *)kallsyms_lookup_name("latest_granting");
+		initialized = true;
+	}
+
+	if (!granting)
+		return 0;
+
+	(*granting)++;
+	return *granting;
+}
+#define get_latest_granting_inc ksym_get_latest_granting_inc
 #endif
 
 #endif // < 5.10
@@ -122,6 +142,13 @@ static int apply_kernelsu_rules_fn(void *ptr)
 	ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "fifo_file", "open");
 	ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "fifo_file", "getattr");
 
+	// use memfd created by su domain
+	ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "memfd_file", "execute");
+	ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "memfd_file", "getattr");
+	ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "memfd_file", "map");
+	ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "memfd_file", "read");
+	ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "memfd_file", "write");
+
 	// bootctl
 	ksu_allow(db, "hwservicemanager", KERNEL_SU_DOMAIN, "dir", "search");
 	ksu_allow(db, "hwservicemanager", KERNEL_SU_DOMAIN, "file", "read");
@@ -130,6 +157,9 @@ static int apply_kernelsu_rules_fn(void *ptr)
 
 	// Allow all binder transactions
 	ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "binder", ALL);
+
+	// Let logd get root process attr
+	ksu_allow(db, "logd", KERNEL_SU_DOMAIN, "process", "getattr");
 
 	// Allow system server kill su process
 	ksu_allow(db, "system_server", KERNEL_SU_DOMAIN, "process", "getpgid");
@@ -153,29 +183,31 @@ void apply_kernelsu_rules()
 	}
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
-	struct selinux_policy *pol, *old_pol = selinux_state.policy;
+	struct selinux_policy *pol, *old_pol;
 	mutex_lock(&selinux_state.policy_mutex);
-	pol = ksu_dup_sepolicy(rcu_dereference_protected(old_pol, lockdep_is_held(&selinux_state.policy_mutex)));
-	if (!pol) {
-		pr_err("failed to dup selinux_policy\n");
+	old_pol = rcu_dereference_protected(selinux_state.policy, lockdep_is_held(&selinux_state.policy_mutex));
+	pol = ksu_dup_sepolicy(old_pol);
+	if (IS_ERR(pol)) {
+		pr_err("failed to dup selinux_policy: %ld\n", PTR_ERR(pol));
 		goto out_unlock;
 	}
 	db = &pol->policydb;
 
 	apply_kernelsu_rules_fn((void *)db);
 
+	pol->latest_granting = old_pol->latest_granting + 1;
 	rcu_assign_pointer(selinux_state.policy, pol);
 	synchronize_rcu();
 	ksu_destroy_sepolicy(old_pol);
 
-	reset_avc_cache();
+	reset_avc_cache(pol->latest_granting);
 out_unlock:
 	mutex_unlock(&selinux_state.policy_mutex);
 #else
 
 	db = get_policydb();
 
-	rwlock_t *lock = ksu_get_policy_rwlock();
+	rwlock_t *lock = get_policy_rwlock();
 	if (!lock)
 		goto do_stop_machine;
 
@@ -185,11 +217,8 @@ out_unlock:
 	 * set_cpus_allowed_ptr() can sleep, use raw_smp_processor_id() to get
 	 * current CPU and bypass preemption checks.
 	 */
-	cpumask_t old_mask;
-	cpumask_copy(&old_mask, ksu_get_current_cpumask_t());
-	set_cpus_allowed_ptr(current, cpumask_of(raw_smp_processor_id()));
-
 	pr_info("%s: type: policy_rwlock \n", __func__);
+	set_cpus_allowed_ptr(current, cpumask_of(raw_smp_processor_id()));
 	write_lock(lock);
 	preempt_enable();
 
@@ -197,7 +226,7 @@ out_unlock:
 
 	preempt_disable();
 	write_unlock(lock);
-	set_cpus_allowed_ptr(current, &old_mask);
+	set_cpus_allowed_ptr(current, cpu_online_mask);
 	goto out_flush;
 
 do_stop_machine:
@@ -206,7 +235,7 @@ do_stop_machine:
 
 out_flush:
 	smp_mb();
-	reset_avc_cache();
+	reset_avc_cache(get_latest_granting_inc());
 #endif
 }
 
@@ -510,11 +539,11 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 
 	mutex_lock(&selinux_state.policy_mutex);
 
-	old_pol = selinux_state.policy;
-	pol = ksu_dup_sepolicy(rcu_dereference_protected(
-		old_pol, lockdep_is_held(&selinux_state.policy_mutex)));
-	if (!pol) {
-		ret = -ENOMEM;
+	old_pol = rcu_dereference_protected(selinux_state.policy, lockdep_is_held(&selinux_state.policy_mutex));
+	pol = ksu_dup_sepolicy(old_pol);
+	if (IS_ERR(pol)) {
+		ret = PTR_ERR(pol);
+		pr_err("ksu_dup_sepolicy err: %d\n", ret);
 		goto out_unlock;
 	}
 	db = &pol->policydb;
@@ -557,15 +586,17 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 			pr_err("sepol: cmd #%u failed, cmd=%u subcmd=%u.\n", cmd_index, header.cmd, header.subcmd);
 		} else {
 			success_cmd_count++;
+			ksu_add_shit_to_list(header.cmd, args);
 		}
 		cmd_index++;
 	}
 
+	pol->latest_granting = old_pol->latest_granting + 1;
 	rcu_assign_pointer(selinux_state.policy, pol);
 	synchronize_rcu();
 	ksu_destroy_sepolicy(old_pol);
 
-	reset_avc_cache();
+	reset_avc_cache(pol->latest_granting);
 	ret = success_cmd_count;
 	goto out_unlock;
 
@@ -634,6 +665,7 @@ static int handle_sepolicy_fn(void *data)
 		else {
 			pr_info("sepol: cmd #%u success, cmd=%u subcmd=%u.\n", cmd_index, header.cmd, header.subcmd);
 			success_cmd_count++;
+			ksu_add_shit_to_list(header.cmd, args);
 		}
 
 		cmd_index++;
@@ -674,14 +706,12 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 	ctx.ctx_payload = (void *)payload;
 	ctx.ctx_data_len = (u64)data_len;
 
-	rwlock_t *lock = ksu_get_policy_rwlock();
+	// HACK: lock is held with preempt enabled!
+	rwlock_t *lock = get_policy_rwlock();
 	if (!lock)
 		goto do_stop_machine;
 
-	cpumask_t old_mask;
-	cpumask_copy(&old_mask, ksu_get_current_cpumask_t());
 	set_cpus_allowed_ptr(current, cpumask_of(raw_smp_processor_id()));
-
 	write_lock(lock);
 	preempt_enable();
 
@@ -689,7 +719,7 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 
 	preempt_disable();
 	write_unlock(lock);
-	set_cpus_allowed_ptr(current, &old_mask);
+	set_cpus_allowed_ptr(current, cpu_online_mask);
 	goto out_done;
 
 do_stop_machine:
@@ -700,7 +730,7 @@ out_done:
 		goto out_free;
 
 	smp_mb();
-	reset_avc_cache();
+	reset_avc_cache(get_latest_granting_inc());
 	ret = success_cmd_count;
 
 out_free:
