@@ -1,0 +1,155 @@
+name: Build Oxygen+ kernel for POCO F3 (alioth)
+
+on:
+  workflow_dispatch:
+    inputs:
+      rom_type:
+        description: "ROM type: aosp = custom AOSP ROMs, ports = OxygenOS/ColorOS ported ROMs"
+        type: choice
+        options:
+          - aosp
+          - ports
+        default: aosp
+      build_nonroot:
+        description: "Build non-root variant"
+        type: boolean
+        default: true
+      build_ksu:
+        description: "Build KernelSU variant"
+        type: boolean
+        default: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      ARCH: arm64
+      SUBARCH: arm64
+      CROSS_COMPILE: aarch64-linux-gnu-
+      CROSS_COMPILE_ARM32: arm-linux-gnueabi-
+      CROSS_COMPILE_COMPAT: arm-linux-gnueabi-
+      CLANG_TRIPLE: aarch64-linux-gnu-
+      KBUILD_BUILD_USER: builder
+      KBUILD_BUILD_HOST: github-actions
+
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Validate inputs
+        run: |
+          if [ "${{ inputs.build_nonroot }}" != "true" ] && [ "${{ inputs.build_ksu }}" != "true" ]; then
+            echo "::error::Enable at least one variant (non-root or KernelSU)"
+            exit 1
+          fi
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio curl device-tree-compiler flex \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi kmod libelf-dev \
+            libncurses-dev libssl-dev lz4 python3 python-is-python3 \
+            rsync unzip zip zlib1g-dev
+          # Some prebuilt clang binaries expect libtinfo.so.5
+          if [ ! -e /usr/lib/x86_64-linux-gnu/libtinfo.so.5 ] && [ -e /usr/lib/x86_64-linux-gnu/libtinfo.so.6 ]; then
+            sudo ln -sf /usr/lib/x86_64-linux-gnu/libtinfo.so.6 /usr/lib/x86_64-linux-gnu/libtinfo.so.5 || true
+          fi
+
+      - name: Cache Clang toolchain
+        id: clang-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/toolchain
+          key: aosp-clang-r547379-v1
+
+      - name: Download AOSP Clang 20 (r547379)
+        if: steps.clang-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/toolchain"
+          curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r547379.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP/toolchain"
+
+      - name: Set up Clang
+        run: |
+          CLANG_BIN="$(dirname "$(find "$RUNNER_TEMP/toolchain" -maxdepth 4 -type f -name clang | head -n 1)")"
+          if [ -z "$CLANG_BIN" ] || [ ! -x "$CLANG_BIN/clang" ]; then
+            echo "::error::clang binary not found"
+            exit 1
+          fi
+          echo "Clang: $CLANG_BIN"
+          "$CLANG_BIN/clang" --version
+          echo "$CLANG_BIN" >> "$GITHUB_PATH"
+
+      - name: Apply AOSP ROM tweaks
+        if: inputs.rom_type == 'aosp'
+        run: bash aosp.sh alioth
+
+      - name: Build non-root variant
+        if: inputs.build_nonroot
+        run: |
+          make -j"$(nproc)" O=out LLVM=1 LLVM_IAS=1 vendor/alioth_defconfig
+          make -j"$(nproc)" O=out LLVM=1 LLVM_IAS=1 Image.gz dtbo.img
+          mkdir -p artifacts/nonroot
+          cp out/arch/arm64/boot/Image.gz artifacts/nonroot/Image.gz
+          cp out/arch/arm64/boot/dtbo.img artifacts/nonroot/dtbo.img
+
+      - name: Enable KernelSU config
+        if: inputs.build_ksu
+        run: |
+          DEFCONFIG=arch/arm64/configs/vendor/alioth_defconfig
+          sed -i 's/# CONFIG_KSU is not set/CONFIG_KSU=y/' "$DEFCONFIG"
+          sed -i 's/# CONFIG_KSU_TAMPER_SYSCALL_TABLE is not set/CONFIG_KSU_TAMPER_SYSCALL_TABLE=y/' "$DEFCONFIG"
+          sed -i 's/# CONFIG_OVERLAY_FS_REDIRECT_DIR is not set/CONFIG_OVERLAY_FS_REDIRECT_DIR=y/' "$DEFCONFIG"
+          sed -i 's/# CONFIG_OVERLAY_FS_INDEX is not set/CONFIG_OVERLAY_FS_INDEX=y/' "$DEFCONFIG"
+          grep -E 'CONFIG_(KSU|KSU_TAMPER_SYSCALL_TABLE|OVERLAY_FS_(REDIRECT_DIR|INDEX))' "$DEFCONFIG"
+
+      - name: Build KernelSU variant
+        if: inputs.build_ksu
+        run: |
+          make -j"$(nproc)" O=out LLVM=1 LLVM_IAS=1 vendor/alioth_defconfig
+          make -j"$(nproc)" O=out LLVM=1 LLVM_IAS=1 Image.gz dtbo.img
+          mkdir -p artifacts/ksu
+          cp out/arch/arm64/boot/Image.gz artifacts/ksu/Image.gz
+          cp out/arch/arm64/boot/dtbo.img artifacts/ksu/dtbo.img
+
+      - name: Package AnyKernel3 zips
+        run: |
+          set -euo pipefail
+          package() {
+            local variant="$1"
+            local name="$2"
+            rm -rf zip_stage
+            mkdir -p zip_stage
+            cp -r AnyKernel3/META-INF AnyKernel3/tools AnyKernel3/modules AnyKernel3/patch AnyKernel3/ramdisk zip_stage/
+            if [ -f AnyKernel3/banner ]; then cp AnyKernel3/banner zip_stage/; fi
+            cp AnyKernel3/oxygen+/alioth zip_stage/anykernel.sh
+            cp "artifacts/${variant}/dtbo.img" zip_stage/dtbo.img
+            if [ "$variant" = "ksu" ]; then
+              cp "artifacts/${variant}/Image.gz" zip_stage/Image-ksu.gz
+              echo "variant=ksu" > zip_stage/kernel.conf
+            else
+              cp "artifacts/${variant}/Image.gz" zip_stage/Image.gz
+              echo "variant=default" > zip_stage/kernel.conf
+            fi
+            chmod 755 zip_stage/META-INF/com/google/android/update-binary
+            rm -f "$name"
+            (cd zip_stage && zip -r9 "../$name" . -x '.*')
+          }
+          if [ -d artifacts/nonroot ]; then
+            package nonroot "OxygenPlus-alioth-${{ inputs.rom_type }}-nonroot-auto.zip"
+          fi
+          if [ -d artifacts/ksu ]; then
+            package ksu "OxygenPlus-alioth-${{ inputs.rom_type }}-KSU-auto.zip"
+          fi
+          ls -lh *.zip
+
+      - name: Upload flashable zips
+        uses: actions/upload-artifact@v4
+        with:
+          name: OxygenPlus-alioth-${{ inputs.rom_type }}
+          path: OxygenPlus-alioth-*.zip
+          if-no-files-found: error
