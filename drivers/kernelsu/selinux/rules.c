@@ -5,6 +5,7 @@
 #include <linux/version.h>
 #include <linux/lockdep.h>
 #include <linux/slab.h>
+#include <linux/stop_machine.h>
 #include <linux/string.h>
 
 #include "uapi/selinux.h"
@@ -192,9 +193,9 @@ static inline rwlock_t *ksu_get_policy_rwlock(void)
     return &selinux_state.ss->policy_rwlock;
 }
 
-static inline cpumask_t *ksu_get_current_cpumask_t(void)
+static inline const cpumask_t *ksu_get_current_cpumask_t(void)
 {
-    return &current->cpus_allowed;
+    return current->cpus_ptr;
 }
 
 static int apply_kernelsu_rules_fn(void *ptr)

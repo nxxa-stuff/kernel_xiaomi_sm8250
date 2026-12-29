@@ -117,14 +117,36 @@ jobs:
           grep -q '^CONFIG_KPROBES=' "$DEFCONFIG" || echo 'CONFIG_KPROBES=y' >> "$DEFCONFIG"
           sed -i 's/# CONFIG_DEBUG_KERNEL is not set/CONFIG_DEBUG_KERNEL=y/' "$DEFCONFIG"
           sed -i 's/# CONFIG_FTRACE is not set/CONFIG_FTRACE=y/' "$DEFCONFIG"
-          if ! grep -q '^CONFIG_FTRACE_SYSCALLS=' "$DEFCONFIG"; then echo 'CONFIG_FTRACE_SYSCALLS=y' >> "$DEFCONFIG"; fi
           if grep -q '^# CONFIG_KALLSYMS_ALL is not set' "$DEFCONFIG"; then
             sed -i 's/# CONFIG_KALLSYMS_ALL is not set/CONFIG_KALLSYMS_ALL=y/' "$DEFCONFIG"
           fi
           grep -q '^CONFIG_KALLSYMS_ALL=' "$DEFCONFIG" || echo 'CONFIG_KALLSYMS_ALL=y' >> "$DEFCONFIG"
           sed -i 's/# CONFIG_OVERLAY_FS_REDIRECT_DIR is not set/CONFIG_OVERLAY_FS_REDIRECT_DIR=y/' "$DEFCONFIG"
           sed -i 's/# CONFIG_OVERLAY_FS_INDEX is not set/CONFIG_OVERLAY_FS_INDEX=y/' "$DEFCONFIG"
-          grep -E 'CONFIG_(KSU|KPROBES|KALLSYMS_ALL|DEBUG_KERNEL|FTRACE|FTRACE_SYSCALLS|OVERLAY_FS_(REDIRECT_DIR|INDEX))' "$DEFCONFIG"
+          grep -E 'CONFIG_(KSU|KPROBES|KALLSYMS_ALL|DEBUG_KERNEL|FTRACE|OVERLAY_FS_(REDIRECT_DIR|INDEX))' "$DEFCONFIG"
+          # CASS removed WALT but left stale WALT fields in sched tracepoints; fix
+          # them so CONFIG_TRACEPOINTS (needed for the sys_enter hook) builds.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("include/trace/events/sched.h")
+          s = p.read_text()
+          repls = [
+              ("\t\t__entry->demand\t\t= task_load(p);", "\t\t__entry->demand\t\t= task_util(p);"),
+              ("\t\t__entry->pred_demand\t= task_pl(p);", "\t\t__entry->pred_demand\t= task_util_est(p);"),
+              ("\t\t__entry->rbl_load \t= cfs_rq->avg.runnable_load_avg;", "\t\t__entry->rbl_load \t= cfs_rq->avg.runnable_avg;"),
+              ("\t\t__entry->rbl_load = se->avg.runnable_load_avg;", "\t\t__entry->rbl_load = se->avg.runnable_avg;"),
+              ("\t\t__entry->cpu_util           = cpu_util(cpu);", "\t\t__entry->cpu_util           = sched_cpu_util(cpu);"),
+              ("\t\t__entry->irqload            = sched_irqload(cpu);", "\t\t__entry->irqload            = 0;"),
+              ("\t\t__entry->reserved           = is_reserved(cpu);", "\t\t__entry->reserved           = 0;"),
+              ("\t\t__entry->high_irq_load      = sched_cpu_high_irqload(cpu);", "\t\t__entry->high_irq_load      = 0;"),
+              ("\t\t__entry->nr_rtg_high_prio_tasks = walt_nr_rtg_high_prio(cpu);", "\t\t__entry->nr_rtg_high_prio_tasks = 0;"),
+              ("\t\t__entry->high_irqload = sched_cpu_high_irqload(cpu);", "\t\t__entry->high_irqload = 0;"),
+          ]
+          for old, new in repls:
+              assert old in s, old
+              s = s.replace(old, new)
+          p.write_text(s)
+          PY
 
       - name: Build KernelSU variant
         if: inputs.build_ksu
