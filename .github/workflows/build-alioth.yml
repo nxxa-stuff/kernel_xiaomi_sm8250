@@ -91,63 +91,100 @@ jobs:
       - name: Build non-root variant
         if: inputs.build_nonroot
         run: |
+          set -euo pipefail
           make -j"$(nproc)" O=out LLVM=1 LLVM_IAS=1 vendor/alioth_defconfig
-          make -j"$(nproc)" O=out LLVM=1 LLVM_IAS=1 Image.gz dtbo.img
+          make -j"$(nproc)" O=out LLVM=1 LLVM_IAS=1 Image.gz dtbo.img dtb.img
           mkdir -p artifacts/nonroot
           cp out/arch/arm64/boot/Image.gz artifacts/nonroot/Image.gz
           cp out/arch/arm64/boot/dtbo.img artifacts/nonroot/dtbo.img
+          cp out/arch/arm64/boot/dtb.img artifacts/nonroot/dtb
+          DTSI=arch/arm64/boot/dts/vendor/qcom/xiaomi-sm8250-common.dtsi
+          cp "$DTSI" /tmp/xiaomi-sm8250-common.dtsi.orig
+          sed -i '/^&pm8150b_fg {/,/^};/ s/^\tqcom,five-pin-battery;/\tqcom,five-pin-battery;\n\tqcom,j3s-batt-profile;/' "$DTSI"
+          grep -q 'qcom,j3s-batt-profile;' "$DTSI"
+          rm -f out/arch/arm64/boot/dts/vendor/qcom/alioth-sm8250-overlay.dtbo out/arch/arm64/boot/dtbo.img
+          make -j"$(nproc)" O=out LLVM=1 LLVM_IAS=1 dtbo.img
+          cp out/arch/arm64/boot/dtbo.img artifacts/nonroot/dtbo-5k.img
+          cp /tmp/xiaomi-sm8250-common.dtsi.orig "$DTSI"
 
       - name: Enable KernelSU config
         if: inputs.build_ksu
         run: |
+          set -euo pipefail
           DEFCONFIG=arch/arm64/configs/vendor/alioth_defconfig
           sed -i 's/# CONFIG_KSU is not set/CONFIG_KSU=y/' "$DEFCONFIG"
-          sed -i 's/# CONFIG_KSU_TAMPER_SYSCALL_TABLE is not set/CONFIG_KSU_TAMPER_SYSCALL_TABLE=y/' "$DEFCONFIG"
+          sed -i 's/# CONFIG_KPROBES is not set/CONFIG_KPROBES=y/' "$DEFCONFIG"
+          grep -q '^CONFIG_KPROBES=' "$DEFCONFIG" || echo 'CONFIG_KPROBES=y' >> "$DEFCONFIG"
+          sed -i 's/# CONFIG_DEBUG_KERNEL is not set/CONFIG_DEBUG_KERNEL=y/' "$DEFCONFIG"
+          sed -i 's/# CONFIG_FTRACE is not set/CONFIG_FTRACE=y/' "$DEFCONFIG"
+          if ! grep -q '^CONFIG_FTRACE_SYSCALLS=' "$DEFCONFIG"; then echo 'CONFIG_FTRACE_SYSCALLS=y' >> "$DEFCONFIG"; fi
+          if grep -q '^# CONFIG_KALLSYMS_ALL is not set' "$DEFCONFIG"; then
+            sed -i 's/# CONFIG_KALLSYMS_ALL is not set/CONFIG_KALLSYMS_ALL=y/' "$DEFCONFIG"
+          fi
+          grep -q '^CONFIG_KALLSYMS_ALL=' "$DEFCONFIG" || echo 'CONFIG_KALLSYMS_ALL=y' >> "$DEFCONFIG"
           sed -i 's/# CONFIG_OVERLAY_FS_REDIRECT_DIR is not set/CONFIG_OVERLAY_FS_REDIRECT_DIR=y/' "$DEFCONFIG"
           sed -i 's/# CONFIG_OVERLAY_FS_INDEX is not set/CONFIG_OVERLAY_FS_INDEX=y/' "$DEFCONFIG"
-          grep -E 'CONFIG_(KSU|KSU_TAMPER_SYSCALL_TABLE|OVERLAY_FS_(REDIRECT_DIR|INDEX))' "$DEFCONFIG"
+          grep -E 'CONFIG_(KSU|KPROBES|KALLSYMS_ALL|DEBUG_KERNEL|FTRACE|FTRACE_SYSCALLS|OVERLAY_FS_(REDIRECT_DIR|INDEX))' "$DEFCONFIG"
 
       - name: Build KernelSU variant
         if: inputs.build_ksu
         run: |
+          set -euo pipefail
           make -j"$(nproc)" O=out LLVM=1 LLVM_IAS=1 vendor/alioth_defconfig
-          make -j"$(nproc)" O=out LLVM=1 LLVM_IAS=1 Image.gz dtbo.img
+          make -j"$(nproc)" O=out LLVM=1 LLVM_IAS=1 Image.gz dtbo.img dtb.img
           mkdir -p artifacts/ksu
           cp out/arch/arm64/boot/Image.gz artifacts/ksu/Image.gz
           cp out/arch/arm64/boot/dtbo.img artifacts/ksu/dtbo.img
+          cp out/arch/arm64/boot/dtb.img artifacts/ksu/dtb
+          DTSI=arch/arm64/boot/dts/vendor/qcom/xiaomi-sm8250-common.dtsi
+          cp "$DTSI" /tmp/xiaomi-sm8250-common.dtsi.orig
+          sed -i '/^&pm8150b_fg {/,/^};/ s/^\tqcom,five-pin-battery;/\tqcom,five-pin-battery;\n\tqcom,j3s-batt-profile;/' "$DTSI"
+          grep -q 'qcom,j3s-batt-profile;' "$DTSI"
+          rm -f out/arch/arm64/boot/dts/vendor/qcom/alioth-sm8250-overlay.dtbo out/arch/arm64/boot/dtbo.img
+          make -j"$(nproc)" O=out LLVM=1 LLVM_IAS=1 dtbo.img
+          cp out/arch/arm64/boot/dtbo.img artifacts/ksu/dtbo-5k.img
+          cp /tmp/xiaomi-sm8250-common.dtsi.orig "$DTSI"
 
-      - name: Package AnyKernel3 zips
+      - name: Package AnyKernel3 zip
         run: |
           set -euo pipefail
-          package() {
-            local variant="$1"
-            local name="$2"
-            rm -rf zip_stage
-            mkdir -p zip_stage
-            cp -r AnyKernel3/META-INF AnyKernel3/tools AnyKernel3/modules AnyKernel3/patch AnyKernel3/ramdisk zip_stage/
-            if [ -f AnyKernel3/banner ]; then cp AnyKernel3/banner zip_stage/; fi
-            cp AnyKernel3/oxygen+/alioth zip_stage/anykernel.sh
-            cp "artifacts/${variant}/dtbo.img" zip_stage/dtbo.img
-            if [ "$variant" = "ksu" ]; then
-              cp "artifacts/${variant}/Image.gz" zip_stage/Image-ksu.gz
-              echo "variant=ksu" > zip_stage/kernel.conf
-            else
-              cp "artifacts/${variant}/Image.gz" zip_stage/Image.gz
-              echo "variant=default" > zip_stage/kernel.conf
-            fi
-            chmod 755 zip_stage/META-INF/com/google/android/update-binary
-            rm -f "$name"
-            (cd zip_stage && zip -r9 "../$name" . -x '.*')
-          }
-          if [ -d artifacts/nonroot ]; then
-            package nonroot "OxygenPlus-alioth-${{ inputs.rom_type }}-nonroot-auto.zip"
-          fi
-          if [ -d artifacts/ksu ]; then
-            package ksu "OxygenPlus-alioth-${{ inputs.rom_type }}-KSU-auto.zip"
-          fi
-          ls -lh *.zip
+          rm -rf zip_stage
+          mkdir -p zip_stage
+          cp -r AnyKernel3/META-INF AnyKernel3/tools zip_stage/
+          if [ -f AnyKernel3/banner ]; then cp AnyKernel3/banner zip_stage/; fi
+          cp AnyKernel3/oxygen+/alioth zip_stage/anykernel.sh
 
-      - name: Upload flashable zips
+          SRC=""
+          if [ -d artifacts/nonroot ]; then SRC="artifacts/nonroot"; fi
+          if [ -d artifacts/ksu ]; then SRC="artifacts/ksu"; fi
+          cp "$SRC/dtb" zip_stage/dtb
+          cp "$SRC/dtbo.img" zip_stage/dtbo.img
+          if [ -f "$SRC/dtbo-5k.img" ]; then cp "$SRC/dtbo-5k.img" zip_stage/dtbo-5k.img; fi
+          if [ -d artifacts/nonroot ]; then cp artifacts/nonroot/Image.gz zip_stage/Image.gz; fi
+          if [ -d artifacts/ksu ]; then cp artifacts/ksu/Image.gz zip_stage/Image-ksu.gz; fi
+
+          if [ -d artifacts/nonroot ] && [ -d artifacts/ksu ]; then
+            VARIANT=default
+          elif [ -d artifacts/nonroot ]; then
+            VARIANT=default
+          else
+            VARIANT=ksu
+          fi
+          {
+            echo '# kernel.conf'
+            echo '# Set to "ksu" if you want KernelSU variant'
+            echo "variant=${VARIANT}"
+            echo '# Set to "5k" if you want to use 5K mAh DTBO'
+            echo 'dtbo=default'
+          } > zip_stage/kernel.conf
+
+          chmod 755 zip_stage/META-INF/com/google/android/update-binary
+          NAME="OxygenPlus-alioth-${{ inputs.rom_type }}.zip"
+          rm -f "$NAME"
+          (cd zip_stage && zip -r9 "../$NAME" . -x '.*')
+          ls -lh "$NAME"
+
+      - name: Upload flashable zip
         uses: actions/upload-artifact@v4
         with:
           name: OxygenPlus-alioth-${{ inputs.rom_type }}
