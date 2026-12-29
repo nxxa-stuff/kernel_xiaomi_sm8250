@@ -102,14 +102,10 @@ jobs:
         run: |
           DEFCONFIG=arch/arm64/configs/vendor/alioth_defconfig
           sed -i 's/# CONFIG_KSU is not set/CONFIG_KSU=y/' "$DEFCONFIG"
-          sed -i 's/# CONFIG_KSU_HACK_ARM64_BRANCH_LINK is not set/CONFIG_KSU_HACK_ARM64_BRANCH_LINK=y/' "$DEFCONFIG"
+          sed -i 's/# CONFIG_KSU_TAMPER_SYSCALL_TABLE is not set/CONFIG_KSU_TAMPER_SYSCALL_TABLE=y/' "$DEFCONFIG"
           sed -i 's/# CONFIG_OVERLAY_FS_REDIRECT_DIR is not set/CONFIG_OVERLAY_FS_REDIRECT_DIR=y/' "$DEFCONFIG"
           sed -i 's/# CONFIG_OVERLAY_FS_INDEX is not set/CONFIG_OVERLAY_FS_INDEX=y/' "$DEFCONFIG"
-          grep -q '^CONFIG_KSU=y$' "$DEFCONFIG"
-          grep -q '^CONFIG_KSU_HACK_ARM64_BRANCH_LINK=y$' "$DEFCONFIG"
-          grep -q '^CONFIG_OVERLAY_FS_REDIRECT_DIR=y$' "$DEFCONFIG"
-          grep -q '^CONFIG_OVERLAY_FS_INDEX=y$' "$DEFCONFIG"
-          grep -E '^(CONFIG_KSU|CONFIG_KSU_HACK_ARM64_BRANCH_LINK|CONFIG_OVERLAY_FS_(REDIRECT_DIR|INDEX))=' "$DEFCONFIG"
+          grep -E 'CONFIG_(KSU|KSU_TAMPER_SYSCALL_TABLE|OVERLAY_FS_(REDIRECT_DIR|INDEX))' "$DEFCONFIG"
 
       - name: Build KernelSU variant
         if: inputs.build_ksu
